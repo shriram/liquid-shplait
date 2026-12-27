@@ -1278,3 +1278,30 @@ check_rejects:
   fun f(s :: String) :: {b :: Boolean | b}:
     s != "é\n"
   ~throws "violated when s = \"é\\n\""
+
+// own_postcondition_in_block
+//
+// Regression: a call in a nested block had its precondition checked
+// with its own postcondition (and the facts of later statements)
+// already assumed, so this verified and h(-5) ran.
+check_rejects:
+  fun f({x :: Int | x > 0}) :: {r :: Boolean | r == #true && x > 0}:
+    #true
+
+  fun h(y :: Int) :: Boolean:
+    block:
+      def ok = f(y)
+      ok
+  ~throws "`h`, call to `f`, argument 1: the claim `y > 0` is violated"
+
+// later_call_in_block
+check_rejects:
+  fun f({x :: Int | x > 0}) :: {r :: Boolean | r == #true && x > 0}:
+    #true
+
+  fun k(y :: Int) :: Boolean:
+    block:
+      def ok = f(y - 100)
+      def ok2 = f(y)
+      ok2
+  ~throws "the claim `(y - 100) > 0` is violated"

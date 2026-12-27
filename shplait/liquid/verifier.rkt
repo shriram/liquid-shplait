@@ -849,6 +849,7 @@
 (define current-box-params (make-parameter (hash)))    ; name -> param
 (define current-extras (make-parameter #f))            ; box of per-obligation lines
 (define current-prefix (make-parameter #f))            ; box of function-level lines
+(define current-hidden-prefix (make-parameter #f))     ; prefix-span or #f
 (define current-unbox-cache (make-parameter #f))       ; box-name -> T
 (define current-measure-cache (make-parameter #f))     ; (src . measure) -> smt
 (define current-failed-locals (make-parameter (hash))) ; name -> why
@@ -874,6 +875,33 @@
 (define (push-prefix! line) (push-into! (current-prefix) line))
 
 (define (extra-lines) (let ([b (current-extras)]) (if b (unbox b) '())))
+
+;; The prefix lines a call obligation must not see: those pushed from
+;; index `from` (inclusive) to `to` (exclusive).  A call scan finds every
+;; call in a statement, nested blocks included, and records the facts of
+;; each nested statement as it goes; the obligations come after the scan.
+;; The facts a scan recorded after it found a call (that call's own
+;; result among them) do not hold where the call's arguments are checked.
+;; Declarations stay, since they assert nothing.
+(struct prefix-span (from to) #:transparent)
+
+(define (prefix-length) (let ([b (current-prefix)]) (if b (length (unbox b)) 0)))
+
+;; Runs `thunk` hiding what was pushed since `snapshot`, the prefix
+;; length when the call was found.
+(define (as-of-call snapshot thunk)
+  (parameterize ([current-hidden-prefix (prefix-span snapshot (prefix-length))])
+    (thunk)))
+
+(define (visible-prefix-lines)
+  (define lines (let ([b (current-prefix)]) (if b (unbox b) '())))
+  (match (current-hidden-prefix)
+    [(prefix-span from to)
+     (for/list ([line (in-list lines)]
+                [i (in-naturals)]
+                #:when (or (< i from) (>= i to) (string-prefix? line "(declare")))
+       line)]
+    [#f lines]))
 
 ;; ======================================================================
 ;; Builtins
@@ -2110,7 +2138,7 @@
         (define actuals
           (for/list ([g (in-list groups)])
             (match g [`(group . ,ts) ts] [_ '()])))
-        (append (list (list name actuals path-conds env))
+        (append (list (list name actuals path-conds env (prefix-length)))
                 (append-map (lambda (a) (find-calls-rec a path-conds env)) actuals)
                 (find-calls-rec rest path-conds env))]
        [_ (find-calls-children stx path-conds env)])]))
@@ -2453,7 +2481,7 @@
 ;; created while building it are already in the prefix.
 (define (assemble path-conds negated-goal)
   (define body
-    (append (let ([b (current-prefix)]) (if b (unbox b) '()))
+    (append (visible-prefix-lines)
             ;; While walking the body, extras and prefix are the same
             ;; box (constants created there must outlive the statement);
             ;; only an obligation-local extras box adds lines here.
@@ -2937,9 +2965,11 @@
     (unless (for/or ([r (in-list reported)]) (string-suffix? why r))
       (add-err! label why)))
   (for ([c (in-list calls)])
-    (match-define (list callee-name actuals path-conds env) c)
+    (match-define (list callee-name actuals path-conds env snapshot) c)
     (parameterize ([current-path (conj (current-path) (conj* path-conds))])
-      (emit-call-obligation! f callee-name actuals path-conds env add-obl! add-err*!))))
+      (as-of-call snapshot
+                  (lambda ()
+                    (emit-call-obligation! f callee-name actuals path-conds env add-obl! add-err*!))))))
 
 (define (emit-call-obligation! f callee-name actuals path-conds env add-obl! add-err!)
   (cond
@@ -3376,7 +3406,8 @@
                                                 add-err! add-obl!)))
                         (lambda (fmt . as) (void)))
          (for ([c (in-list (find-calls toks env))])
-           (match-define (list callee-name actuals path-conds call-env) c)
+           ;; no prefix at top level, so nothing to hide
+           (match-define (list callee-name actuals path-conds call-env _) c)
            (parameterize ([current-path (conj (current-path) (conj* path-conds))])
              ;; the built-ins `unreachable()` and `assert(P)`
              (let ([o (with-handlers ([unsupported?
