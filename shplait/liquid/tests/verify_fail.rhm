@@ -18,109 +18,6 @@ check_rejects:
     needs_positive(n)
   ~throws "assert: the claim `n > 0` is violated when n ="
 
-// box_argument_violates
-//
-// The initial contents of a box passed to a Boxof-refined parameter
-// must satisfy the element refinement; otherwise this program would
-// print -5 while claiming `y >= 0`.
-check_rejects:
-  fun readback(b :: Boxof({v :: Int | v >= 0})) :: {y :: Int | y >= 0}:
-    unbox(b)
-
-  def bx = box(-5)
-
-  readback(bx)
-  ~throws "initial contents of box `bx`"
-
-// box_decrement
-//
-// The bounded_counter pull-test bug: subtracting 1 from a counter
-// whose declared invariant is n >= 0 can drive it below zero.
-//
-// Counterexample expected: when the box's contents are 0, the new
-// value would be -1, violating the box's element refinement.
-check_rejects:
-  fun decrement(b :: Boxof({ n :: Int | n >= 0 })) :: Void:
-    set_box(b, unbox(b) - 1)
-  ~throws "is violated"
-
-// box_escapes
-//
-// A Boxof parameter used anywhere other than unbox/set_box/a
-// matching Boxof position could be aliased into a second view of
-// the same cell, so the occurrence is an error.
-check_rejects:
-  fun leak(b :: Boxof({v :: Int | v >= 0})) :: Boxof(Int):
-    b
-  ~throws "may be used only in `unbox(b)`"
-
-// box_forward_to_unrefined
-//
-// Forwarding a refined box into a parameter that carries no element
-// refinement would let the callee write anything into it, so the
-// forward is rejected rather than the claim silently dropped.
-check_rejects:
-  fun anything(b :: Boxof(Int)) :: Void:
-    set_box(b, -5)
-
-  fun keeper(b :: Boxof({v :: Int | v >= 0})) :: Void:
-    anything(b)
-  ~throws "needs a `Boxof` with no element refinement"
-
-// box_set_negative_literal
-//
-// Set a Boxof({n | n >= 0}) to a value that's always negative.
-// Counterexample is the obligation itself: the value -3 is not >= 0.
-check_rejects:
-  fun set_to_neg(b :: Boxof({ n :: Int | n >= 0 })) :: Void:
-    set_box(b, 0 - 3)
-  ~throws "is violated"
-
-// box_stale_after_call
-//
-// The value read from a box before a call that can write to it is
-// not assumed to still be there afterwards.  If the checker reused
-// the earlier read, `a - unbox(b)` would look like 0 and this
-// program would be accepted; with the cache invalidated it is
-// correctly refuted.
-check_rejects:
-  fun bump(b :: Boxof({ v :: Int | v >= 0 })) :: Void:
-    set_box(b, unbox(b) + 1)
-
-  fun stale(b :: Boxof({ v :: Int | v >= 0 })) :: Void:
-    def a = unbox(b)
-    bump(b)
-    set_box(b, a - unbox(b))
-  ~throws "is violated"
-
-// box_subtract_constant
-//
-// Subtract a constant larger than the box's lower bound allows.
-// Counterexample: when unbox(b) = 0, result = -5.
-check_rejects:
-  fun bad_offset(b :: Boxof({ n :: Int | n >= 0 })) :: Void:
-    set_box(b, unbox(b) - 5)
-  ~throws "is violated"
-
-// box_two_views
-//
-// One box may not be viewed both as a plain `Boxof(Int)` (which may
-// be written freely) and as a refined `Boxof({v | v >= 0})` (whose
-// contents are then assumed non-negative): if it could, `readback`
-// would return -5 while claiming a non-negative result.
-check_rejects:
-  fun launder(b :: Boxof(Int)) :: Void:
-    set_box(b, -5)
-
-  fun readback(b :: Boxof({v :: Int | v >= 0})) :: {y :: Int | y >= 0}:
-    unbox(b)
-
-  def bx = box(1)
-
-  launder(bx)
-  readback(bx)
-  ~throws "may be viewed through only one element refinement"
-
 // call_constant
 //
 // Call with a literal that violates the callee's precondition.
@@ -1305,3 +1202,101 @@ check_rejects:
       def ok2 = f(y)
       ok2
   ~throws "the claim `(y - 100) > 0` is violated"
+
+// box_stale_after_write
+//
+// Regression, from Yigit Efe Enhos: the two reads were taken to be equal,
+// so this verified and returned 1.  Nothing is known about what a box
+// holds, so no claim can depend on it.
+check_rejects:
+  fun f(b :: Boxof(Int)) :: {r :: Int | r == 0}:
+    def old = unbox(b)
+    set_box(b, old + 1)
+    unbox(b) - old
+
+  f(box(0))
+  ~throws "the claim `r == 0` is violated"
+
+// box_read_twice
+//
+// Not even with no write in sight: `b` may have another name.
+check_rejects:
+  fun f(b :: Boxof(Int)) :: {r :: Int | r == 0}:
+    unbox(b) - unbox(b)
+  ~throws "the claim `r == 0` is violated"
+
+// box_test_then_read
+//
+// A test of one read says nothing about the next.
+check_rejects:
+  fun f(b :: Boxof(Int)) :: {r :: Int | r > 0}:
+    if unbox(b) > 0
+    | unbox(b)
+    | 1
+  ~throws "the claim `r > 0` is violated"
+
+// box_written_by_other_name
+//
+// The write is in a function passed as an argument.
+check_rejects:
+  def bx = box(0)
+
+  fun f(b :: Boxof(Int), g :: () -> Void) :: {r :: Int | r == 0}:
+    def old = unbox(b)
+    g()
+    unbox(b) - old
+
+  f(bx, fun (): set_box(bx, 7))
+  ~throws "the claim `r == 0` is violated"
+
+// box_equality_changes
+//
+// Regression: `==` compares what boxes hold, so two values can be
+// equal now and different after a write.  This verified and returned 1.
+check_rejects:
+  type H
+  | hold(b :: Boxof(Int))
+
+  fun f(x :: H, y :: H, c :: Boxof(Int)) :: {r :: Int | r == 0}:
+    if x == y
+    | block:
+        set_box(c, 5)
+        if x == y | 0 | 1
+    | 0
+
+  def bx = box(1)
+  f(hold(bx), hold(box(1)), bx)
+  ~throws "the claim `r == 0` is violated"
+
+// box_equality_changes_nested
+//
+// The box may be deeper: here, in a datatype inside an option.
+check_rejects:
+  type H
+  | hold(b :: Boxof(Int))
+
+  type K
+  | k(h :: H, n :: Int)
+
+  fun f(x :: Optionof(K), y :: Optionof(K), c :: Boxof(Int)) :: {r :: Int | r == 0}:
+    if x == y
+    | block:
+        set_box(c, 5)
+        if x == y | 0 | 1
+    | 0
+  ~throws "the claim `r == 0` is violated"
+
+// box_equality_changes_poly
+//
+// Or behind a type variable.
+check_rejects:
+  fun f(x :: ?a, y :: ?a, c :: Boxof(Int)) :: {r :: Int | r == 0}:
+    if x == y
+    | block:
+        set_box(c, 5)
+        if x == y | 0 | 1
+    | 0
+
+  def bx = box(1)
+  f(bx, box(1), bx)
+  ~throws "the claim `r == 0` is violated"

@@ -2,9 +2,15 @@
 
 // README: mutable state.
 
-fun bump(b :: Boxof({v :: Int | v >= 0})) :: Void:
-  set_box(b, unbox(b) + 1)
+fun needs_positive({n :: Int | n > 0}) :: Int:
+  n
 
-def counter = box(0)
+fun use(b :: Boxof(Int)) :: Int:
+  def n = unbox(b)
+  if n > 0
+  | needs_positive(n)
+  | error(#'use, "not positive")
 
-bump(counter)
+def counter = box(1)
+
+use(counter)

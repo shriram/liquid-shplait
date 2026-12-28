@@ -1,18 +1,23 @@
 #lang shplait/liquid
 
-// Mutable counter whose value is supposed to stay non-negative.
-// Boxof carries a refined Int.  The refinement is not enforced yet;
-// this exercise confirms refinements survive through Boxof + mutation.
+// A mutable counter that should stay non-negative.  The checker knows
+// nothing about what a box holds, so each operation reads the counter
+// and tests what it read; what it computes from that is then checked.
 
-def counter = box(0)  // element refinement lives on the fun parameters
+fun decrement({n :: Int | n > 0}) :: {r :: Int | r >= 0}:
+  n - 1
 
-fun increment(b :: Boxof({ n :: Int | n >= 0 })) :: Void:
-  set_box(b, unbox(b) + 1)
+fun step_down(counter :: Boxof(Int)) :: {r :: Int | r >= 0}:
+  def n = unbox(counter)
+  if n > 0
+  | def r = decrement(n)
+    set_box(counter, r)
+    r
+  | 0
 
-fun read(b :: Boxof({ n :: Int | n >= 0 })) :: Int:
-  unbox(b)
+def counter = box(2)
 
-increment(counter)
-increment(counter)
-increment(counter)
-read(counter)
+step_down(counter)
+step_down(counter)
+step_down(counter)
+unbox(counter)

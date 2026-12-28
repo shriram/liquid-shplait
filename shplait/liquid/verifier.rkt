@@ -7,8 +7,7 @@
 ;; STRUCTURED stash captured by the `fun`/`def` wrapper macros — not
 ;; a re-parse of the source — so discovery of definitions is exact.
 ;; (One bounded re-parse remains: scanning top-level expression
-;; groups for calls to refined functions and for `def x = box(...)`;
-;; see `top-level-obligations`.)
+;; groups for calls to refined functions; see `top-level-obligations`.)
 ;;
 ;; The checker FAILS CLOSED.  Every obligation either
 ;;   - is discharged by Z3 (unsat),
@@ -25,11 +24,6 @@
 ;;              fun bodies, def right-hand sides, and top-level
 ;;              expressions: preconditions + path conditions entail
 ;;              the callee's parameter predicate on the actual.
-;;   SET_BOX    for set_box(b, v) where b is a Boxof-refined
-;;              parameter: v satisfies the element predicate.
-;;   BOX-ARG    for a `box(e)` (or a top-level `def n = box(e)`)
-;;              reaching a Boxof-refined parameter: e satisfies the
-;;              element predicate.
 ;;   DEF        for each refined def: the right-hand side satisfies
 ;;              the predicate.
 ;;   REACH      for each call to the built-in `unreachable()`: the
@@ -64,7 +58,7 @@
 ;;   builtins (`max`, `min`, `add1`, `sub1`, `is_even`, `is_odd`,
 ;;   `length`, `string_length`, `is_empty`, `is_cons`, `cons`);
 ;;   `error`, and the shplait/liquid built-ins `unreachable` and
-;;   `assert` (lang/builtins.rhm); `unbox` on a Boxof parameter.
+;;   `assert` (lang/builtins.rhm).
 ;;   Anything else is an unsupported-construct ERROR when it appears
 ;;   where a translation is required.
 ;;
@@ -78,25 +72,13 @@
 ;; what makes refinements such as
 ;; `{xs :: Listof(Int) | length(xs) > 0}` checkable.
 ;;
-;; MUTABLE STATE.  Refinements over the heap are unsound without
-;; aliasing control, so the surface is RESTRICTED rather than modeled
-;; (see `check-box-usage!` and `classify-box-defs`):
-;;   - a `Boxof` parameter may appear only as the target of
-;;     `unbox`/`set_box`, or as a whole argument in another `Boxof`
-;;     parameter position carrying the SAME element refinement;
-;;   - an argument in a `Boxof` parameter position must be a literal
-;;     `box(e)` (then `e` is checked against the element predicate),
-;;     a `Boxof` parameter with the same element refinement, or a
-;;     top-level `def name = box(e)` all of whose uses in the module
-;;     agree on one element refinement (then `e` is checked);
-;;   - the unbox cache is invalidated by every statement that can
-;;     write to a box.
-;; Together these make the element refinement a real invariant: it is
-;; established wherever a box enters a refined position and
-;; re-established by every write.  Without them a box could be
-;; viewed through two different refinements and the checker would
-;; accept programs that violate their own specification at run time
-;; (the box_* cases in tests/verify_fail.rhm).
+;; MUTABLE STATE.  State and refinements do not mix: a refinement is a
+;; lasting fact, and what a box holds is not.  So no refinement may
+;; describe the contents of a box, by its type or by `unbox`, and
+;; nothing is known about the result of an `unbox`, not even that two
+;; of them are equal.  What a program needs to know, it reads into a
+;; variable and tests.  Shplait's `==` compares the contents of boxes,
+;; so it too needs care (see `mutable-sort?`).
 ;;
 ;; Known limitation: calls are not allowed inside refinement
 ;; predicates, except the builtins and measures listed above.
@@ -197,11 +179,9 @@
 ;; Records
 ;; ======================================================================
 
-;; param: (param name-sym base-toks refinement-or-#f kind)
+;; param: (param name-sym base-toks refinement-or-#f)
 ;;   refinement: (refinement bound-sym pred-toks)
-;;   kind: 'plain | 'boxof   ('boxof = Boxof({el :: T | P}) parameter,
-;;                            in which case base-toks is the ELEMENT type)
-(struct param (name base refinement kind) #:transparent)
+(struct param (name base refinement) #:transparent)
 (struct refinement (bound pred-toks) #:transparent)
 ;; fn: (fn name-sym params ret-refinement-or-#f ret-base-toks body-groups)
 (struct fn (name params ret ret-base body-groups) #:transparent)
@@ -307,11 +287,10 @@
      (fn (id-sym name)
          (for/list ([p (in-list (tl->list params-tl))])
            (match (tl->list p)
-             [(list pname base refinement-field kind)
+             [(list pname base refinement-field)
               (param (id-sym pname)
                      (base->toks (stx-datum base))
-                     (parse-refinement-field refinement-field)
-                     (stx-datum kind))]))
+                     (parse-refinement-field refinement-field))]))
          (parse-refinement-field ret)
          (ret-base-of ret ret-base)
          (stx->groups body))]))
@@ -450,12 +429,6 @@
 ;; The SMT sort of an option's or a pair's component.
 (define (component-smt s) (or (sort-smt s) "Opaque"))
 
-;; Boxof(T) -> the tokens of T, else #f.
-(define (box-element-base ts)
-  (match ts
-    [(list 'Boxof (list 'parens (cons 'group inner))) inner]
-    [_ #f]))
-
 ;; An SMT-LIB string literal.  Only printable ASCII appears as itself
 ;; (a double quote doubled); every other character, and the backslash,
 ;; is written \u{...}, so the script stays ASCII.
@@ -506,11 +479,8 @@
 ;; checker reads in a scope comes from the environment passed down to
 ;; it.  (A local `def` may not, because the function's return claim is
 ;; read in the scope after its `def`s, where a shadowed parameter would
-;; be the wrong one.)  The exception is a `Boxof` parameter, whose uses
-;; are policed by name.
+;; be the wrong one.)
 (define (bind-let x rhs env)
-  (when (hash-ref (current-box-params) x #f)
-    (unsup "`let ~a` shadows a `Boxof` parameter; rename it" x))
   (define t (with-handlers ([unsupported? (lambda (e) (failed-local (unsupported-why e)))])
               (expr->term rhs env)))
   (cond
@@ -800,13 +770,58 @@
        (unsup "`~a` compares ~a with ~a" op (term-word a) (term-word b)))
      (when (eq? (T-sort a) 'opaque)
        (unsup "`~a` is not supported on ~a" op (term-word a)))
-     (t-bool (format "(~a ~a ~a)" smt (T-smt a) (T-smt b)))]
+     (define same (format "(= ~a ~a)" (T-smt a) (T-smt b)))
+     (cond
+       [(not (mutable-sort? (T-sort a))) (t-bool (format "(~a ~a ~a)" smt (T-smt a) (T-smt b)))]
+       [(current-in-measure)
+        (unsup "a measure may not use `~a` on ~a, whose value may contain a box or an array" op (term-word a))]
+       ;; in a refinement: the same object
+       [(not (current-allow-calls)) (t-bool (if (eq? op '==) same (format "(not ~a)" same)))]
+       ;; run now: true of the same object, and perhaps of two that are
+       ;; equal only for now
+       [else
+        (define now (fresh-name "equal_result"))
+        (push-extra! (format "(declare-const ~a Bool)" now))
+        (push-extra! (format "(assert (=> ~a ~a))" same now))
+        (t-bool (if (eq? op '==) now (format "(not ~a)" now)))])]
     [else
      (define who (format "operator `~a`" op))
      (define x (need-sort a arg-sort who))
      (define y (need-sort b arg-sort who))
      (define s (format "(~a ~a ~a)" smt x y))
      (if (eq? (third (hash-ref op-info op)) 'int) (t-int s) (t-bool s))]))
+
+;; Might a value of sort `s` contain a box or an array?  Shplait's `==`
+;; compares their contents, so two such values can be equal now and
+;; different later.  Z3's `=` means the same object, which lasts.
+(define (mutable-sort? s)
+  (define immutable-types '(Int Boolean Symbol Char String Void Syntax Listof Optionof))
+  ;; seen: the datatypes being looked into
+  (define (sort? s seen)
+    (match s
+      [(or 'int 'bool 'sym 'char 'str) #f]
+      [(list 'opt a) (sort? a seen)]
+      [(list 'pair a b) (or (sort? a seen) (sort? b seen))]
+      [(list 'data n)
+       (and (not (memq n seen))
+            (for*/or ([c (in-list (hash-ref (current-type-table) n))]
+                      [f (in-list (cdr c))])
+              (type? (dfield-base f) (cons n seen))))]
+      ;; a type variable, or a component the checker does not model
+      [_ #t]))
+  (define (type? toks seen)
+    (match toks
+      ['() #f]
+      [(cons '(op ?) _) #t]
+      [(cons (list 'op _) more) (type? more seen)]
+      [(cons (cons (or 'parens 'group) inner) more) (or (type? inner seen) (type? more seen))]
+      [(cons (? symbol? n) more)
+       (or (cond [(memq n immutable-types) #f]
+                 [(hash-ref (current-type-table) n #f) (sort? (list 'data n) seen)]
+                 [else #t])
+           (type? more seen))]
+      [_ #t]))
+  (sort? s '()))
 
 ;; Truncating division and sign-of-divisor modulo, matching shplait.
 ;; SMT-LIB `div`/`mod` are Euclidean; shplait's `/` truncates toward
@@ -846,11 +861,9 @@
   (define h (current-symbol-codes))
   (unless h (unsup "symbol literal `#'~a` outside a module" sym))
   (hash-ref! h sym (lambda () (hash-count h))))
-(define current-box-params (make-parameter (hash)))    ; name -> param
 (define current-extras (make-parameter #f))            ; box of per-obligation lines
 (define current-prefix (make-parameter #f))            ; box of function-level lines
 (define current-hidden-prefix (make-parameter #f))     ; prefix-span or #f
-(define current-unbox-cache (make-parameter #f))       ; box-name -> T
 (define current-measure-cache (make-parameter #f))     ; (src . measure) -> smt
 (define current-failed-locals (make-parameter (hash))) ; name -> why
 (define current-allow-calls (make-parameter #t))       ; #f inside predicates
@@ -860,7 +873,6 @@
 ;; saying why the checker cannot use that def.  See compute-top-consts.
 (struct top-const (term lines) #:transparent)
 (define current-top-consts (make-parameter (hash)))
-(define current-param-env (make-parameter (hash)))     ; params visible to predicates
 
 (define fresh-counter 0)
 (define (fresh-name prefix)
@@ -923,11 +935,10 @@
 ;; and a call to one may appear in checked code: nothing is known about
 ;; its result except its type, as for a module function with no return
 ;; refinement, and nothing is checked about its arguments (their
-;; preconditions, if any, are checked when the program runs).  The box
-;; operations are not here: their use is restricted (see Box usage
-;; discipline).
+;; preconditions, if any, are checked when the program runs).
 (define unmodeled-builtins
-  '(first list_get foldl foldr member map2
+  '(box unbox set_box
+    first list_get foldl foldr member map2
     string_to_symbol to_string
     map_get map_get_k map_set map_update map_remove map_delete map_keys
     print println
@@ -1160,17 +1171,6 @@
        [(equal? head '(op !))
         (define-values (v r) (parse-expr rest 35 env))
         (values (t-bool (format "(not ~a)" (bool-of v "prefix `!`"))) r)]
-       ;; ---- unbox(b)
-       [(and (eq? head 'unbox) next-parens)
-        (match (parens-groups next-parens)
-          [(list (list (? symbol? box-name)))
-           (values (unbox-term box-name) (cdr rest))]
-          [_ (unsup "`unbox` must be applied to a `Boxof` parameter")])]
-       ;; ---- box(e) / set_box are not expressions the checker uses
-       [(and (eq? head 'box) next-parens)
-        (unsup "`box(...)` is allowed only as the argument for a `Boxof` parameter")]
-       [(and (eq? head 'set_box) next-parens)
-        (unsup "`set_box(...)` cannot be used as a value")]
        ;; ---- `if c | a | b` as an expression: an ite term.  This is
        ;; what lets a predicate say `y == (if a > b | a | b)`.
        [(eq? head 'if)
@@ -1251,9 +1251,6 @@
                          (render-toks (untranslated-toks v))
                          (untranslated-why v)))
                 (values v rest))]
-          [(hash-ref (current-box-params) head #f)
-           (unsup "`Boxof` parameter `~a` may be used only in `unbox(~a)`, `set_box(~a, ...)`, or as a whole argument to a `Boxof` parameter with the same element refinement"
-                  head head head)]
           [(hash-ref (current-failed-locals) head #f)
            => (lambda (why)
                 (unsup "local definition `~a` cannot be checked: ~a" head why))]
@@ -1286,30 +1283,6 @@
         (unsup "`~a` forms are not supported in checked code" (car head))]
        [else (unsup "cannot analyze `~a`" head)])]
     [_ (unsup "expected an expression")]))
-
-(define (unbox-term box-name)
-  (define p (hash-ref (current-box-params) box-name #f))
-  (unless p
-    (unsup "`unbox` target `~a` is not a `Boxof` parameter of this function" box-name))
-  (define cache (current-unbox-cache))
-  (cond
-    [(and cache (hash-ref cache box-name #f)) => values]
-    [else
-     (define elem-sort (base-sort (param-base p)))
-     (unless (sort-smt elem-sort)
-       (unsup "the contents of `~a`, of type ~a, cannot be used in a claim"
-              box-name (base-name (param-base p))))
-     (define const (fresh-name (format "~a_content" box-name)))
-     (push-prefix! (format "(declare-const ~a ~a)" const (sort-smt elem-sort)))
-     (define t (t-of const elem-sort (string->symbol const)))
-     (when (and (param-refinement p) (not (trivially-true? (param-refinement p))))
-       (match-define (refinement bound pred) (param-refinement p))
-       (push-prefix! (format "(assert ~a)"
-                             (bool-of (parameterize ([current-allow-calls #f])
-                                        (expr->term pred (hash-set (current-param-env) bound t)))
-                                      "a Boxof element refinement"))))
-     (when cache (hash-set! cache box-name t))
-     t]))
 
 (define predicate-callables '(max min add1 sub1 is_even is_odd length string_length array_length is_empty is_cons
                               string_append
@@ -1497,6 +1470,8 @@
                  (or msr
                      (hash-ref (current-ctor-table) head #f)
                      (and (memq head predicate-callables) (not callee))))
+      (when (eq? head 'unbox)
+        (unsup "a predicate may not call `unbox`: the contents of a box can change"))
       (unsup "a predicate may not call `~a` (see The Predicate Language in the guide)"
              head)))
   (cond
@@ -1517,16 +1492,13 @@
      (unless (= (length arg-groups) (length (fn-params callee)))
        (unsup "call to `~a` with ~a argument(s); its definition has ~a"
               head (length arg-groups) (length (fn-params callee))))
-     ;; Translate the arguments the checker is responsible for (box
-     ;; positions are handled by check-box-usage!).  The resulting
+     ;; Translate the arguments.  The resulting
      ;; environment is what a dependent return refinement — one that
      ;; mentions the callee's own parameters — is interpreted in.
      (define callee-env
        (for/fold ([e (hash)]) ([ts (in-list arg-groups)]
                                [cp (in-list (fn-params callee))])
-         (if (param-box-class cp)
-             e
-             (hash-set e (param-name cp) (expr->term ts env)))))
+         (hash-set e (param-name cp) (expr->term ts env))))
      ;; Instantiate the callee's type variables from the sorts of the
      ;; arguments: `?a` in a parameter's type (whole, or inside an
      ;; option or a pair) binds `a` to the corresponding sort of its
@@ -1713,7 +1685,7 @@
   (define (builtin-named? name) (not (hash-ref (current-sig-table) name #f)))
   ;; a `def` may not shadow: its name then stands for the reason
   (define (shadow-why x)
-    (and (or (hash-ref env x #f) (hash-ref (current-box-params) x #f))
+    (and (hash-ref env x #f)
          (format "local `def ~a` shadows a parameter or an earlier local definition; rename it" x)))
   ;; the term of a `def`'s right-hand side and what must hold for it to
   ;; return, or #f and why it cannot be translated
@@ -1900,7 +1872,7 @@
     (cond
       [else
        (when (and (not (regexp-match? #rx"^_" (symbol->string name)))
-                  (or (hash-ref env name #f) (hash-ref (current-box-params) name #f)))
+                  (hash-ref env name #f))
          (unsup "`match` pattern variable `~a` shadows an existing binding; rename it"
                 name))
        (define const (fresh-name (format "~a_field" name)))
@@ -1987,7 +1959,7 @@
         (match gs
           [(list (list 'group (? symbol? v)))
            (when (and (not (regexp-match? #rx"^_" (symbol->string v)))
-                      (or (hash-ref env v #f) (hash-ref (current-box-params) v #f)))
+                      (hash-ref env v #f))
              (unsup "`match` pattern variable `~a` shadows an existing binding; rename it" v))
            (values (if (regexp-match? #rx"^_" (symbol->string v))
                        env
@@ -2013,7 +1985,7 @@
 
 ;; ======================================================================
 ;; Call discovery: a TOTAL deep scan (never errors), used to find
-;; call sites and set_box sites in any tree.  Path conditions are
+;; call sites in any tree.  Path conditions are
 ;; collected best-effort; an untranslatable guard contributes no path
 ;; condition, which makes the eventual obligation STRONGER (checked
 ;; unconditionally) — the conservative, sound direction.
@@ -2284,15 +2256,14 @@
                 (string-append (substring trimmed 0 200) "...")
                 trimmed))]))
 
-;; The text of a claim for a message: the predicate as the user wrote it,
-;; with the internal `%v` (a box's element) shown in words.  With
-;; `subst`, a hash from the callee's names to the actual argument tokens,
+;; The text of a claim for a message: the predicate as the user wrote it.
+;; With `subst`, a hash from the callee's names to the actual argument tokens,
 ;; the claim is shown in the caller's terms: `i < rows(m)` at a call
 ;; `set(t, j, i, v)` reads `j < rows(t)`.
 (define (render-claim pred-toks [subst #f])
   (with-handlers ([(lambda (e) #t) (lambda (e) #f)])
     (define toks (if subst (subst-toks pred-toks subst) pred-toks))
-    (regexp-replace* #rx"%v" (render-toks toks) "the contents")))
+    (render-toks toks)))
 
 (define (subst-toks toks subst)
   (define (one t)
@@ -2322,7 +2293,7 @@
 
 ;; The checker names its SMT constants after the source: `h_field_3` is
 ;; the pattern variable `h`, `to_minutes_result_5` the result of a call to
-;; `to_minutes`, `clock_content_1` the contents of the box `clock`,
+;; `to_minutes`,
 ;; `length_of_l_2` the measure `length(l)`.  Undo that for the reader.
 (define (source-name n)
   (define base (regexp-replace #px"_[0-9]+$" n ""))
@@ -2331,7 +2302,6 @@
     [(regexp-match #px"^(length|string_length|array_length)_of_(.*)$" base)
      => (lambda (m) (format "~a(~a)" (second m) (source-name (third m))))]
     [(regexp-match #px"^(.*)_result$" base) => (lambda (m) (format "~a(...)" (second m)))]
-    [(regexp-match #px"^(.*)_content$" base) => (lambda (m) (format "unbox(~a)" (second m)))]
     [(regexp-match #px"^(.*)_element$" base) => (lambda (m) (format "~a[...]" (second m)))]
     [else base]))
 
@@ -2475,7 +2445,7 @@
          [_ #f])))
 
 ;; An obligation's script is the preamble, the function-level prefix
-;; AS OF NOW (declarations, preconditions, unbox constants, local
+;; AS OF NOW (declarations, preconditions, local
 ;; bindings), then the lines this obligation itself needed.  Call
 ;; `assemble` only after the goal has been built, so that constants
 ;; created while building it are already in the prefix.
@@ -2535,41 +2505,15 @@
       (parameterize ([current-allow-calls #f]
                      [current-extras (box '())]
                      [current-prefix (box '())]
-                     [current-measure-cache (make-hash)]
-                     [current-unbox-cache (make-hash)])
+                     [current-measure-cache (make-hash)])
         (bool-of (expr->term (refinement-pred-toks r)
                              (hash-set env (refinement-bound r) bound-term))
                  (format "the refinement on ~a" who))
         #t))]))
 
 ;; ======================================================================
-;; Box usage discipline
+;; Constructor usage
 ;; ======================================================================
-
-;; A box "class" identifies the invariant a box is viewed through:
-;; (list 'box #f) for no claim, (list 'box normalized-pred) otherwise.
-(define (normalize-pred r)
-  (and r
-       (not (trivially-true? r))
-       (subst-sym (refinement-pred-toks r) (refinement-bound r) '%v)))
-
-(define (subst-sym x from to)
-  (cond [(eq? x from) to]
-        [(pair? x) (cons (subst-sym (car x) from to) (subst-sym (cdr x) from to))]
-        [else x]))
-
-(define (param-box-class p)
-  (cond
-    [(eq? (param-kind p) 'boxof) (list 'box (normalize-pred (param-refinement p)))]
-    [(box-element-base (param-base p)) (list 'box #f)]
-    [else #f]))
-
-(define (class-desc cls)
-  (match cls
-    [(list 'box #f) "a `Boxof` with no element refinement"]
-    [(list 'box pred) (format "a `Boxof` whose element satisfies `~a`"
-                              (render-toks (subst-sym pred '%v 'v)))]
-    [_ "a non-box position"]))
 
 ;; A constructor with a refined field may be used only as the head of
 ;; a direct call.  Used as a value (`map(circle, xs)`) it would build
@@ -2597,138 +2541,9 @@
          [_ (when (pair? (car x)) (walk (car x)))
             (walk (cdr x))])])))
 
-;; The single identifier an argument consists of, if it is one.
-(define (box-arg-name toks)
-  (match toks [(list (? symbol? s)) s] [_ #f]))
-
-;; The `box(e)` an argument consists of, if it is one.
-(define (box-arg-literal toks)
-  (match toks
-    [(list 'box (list 'parens (cons 'group inner))) inner]
-    [_ #f]))
-
-;; Module-level box defs: name -> (cons init-toks class-or-#f).
-(define current-box-defs (make-parameter (hash)))
-
-;; Walk a token tree enforcing the box rules.  `box-param` maps a
-;; symbol to a param or #f; `on-box-arg` is called for each argument
-;; landing in a box position; `err` reports a disallowed occurrence.
-(define (walk-box-tree stx box-param on-box-arg err)
-  (define (allowed-target? a) (and (box-arg-name a) (box-param (box-arg-name a))))
-  ;; the `Boxof` parameters a token tree mentions
-  (define (box-names-in x)
-    (cond
-      [(and (symbol? x) (box-param x)) (list x)]
-      [(pair? x) (remove-duplicates (append (box-names-in (car x)) (box-names-in (cdr x))))]
-      [else '()]))
-  (define (walk x)
-    (cond
-      [(not (pair? x)) (void)]
-      [else
-       (match x
-         ;; A function defined inside this one may be called after the
-         ;; enclosing function has read a box, when the box may have
-         ;; changed; the checker tracks a box's contents only within
-         ;; the function that receives it, so such a function may not
-         ;; use the box at all.
-         [(cons 'fun _)
-          #:when (fun-def-parts x)
-          (for ([b (in-list (box-names-in x))])
-            (err "a local function may not use the enclosing function's `Boxof` parameter `~a`"
-                 b))]
-         [(list-rest (? symbol? name) (cons 'parens groups) rest)
-          (define actuals
-            (for/list ([g (in-list groups)])
-              (match g [`(group . ,ts) ts] [_ '()])))
-          (cond
-            [(memq name '(unbox set_box))
-             (for ([a (in-list actuals)] [j (in-naturals 1)])
-               (unless (and (= j 1) (allowed-target? a)) (walk a)))]
-            [else
-             (define callee (hash-ref (current-sig-table) name #f))
-             (for ([a (in-list actuals)] [j (in-naturals 1)])
-               (define cp (and callee
-                               (<= j (length (fn-params callee)))
-                               (list-ref (fn-params callee) (sub1 j))))
-               (define cls (and cp (param-box-class cp)))
-               (cond
-                 [cls (on-box-arg name j a cls)]
-                 [else (walk a)]))])
-          (walk rest)]
-         [(cons (? symbol? name) rest)
-          #:when (box-param name)
-          (err "`Boxof` parameter `~a` may be used only in `unbox(~a)`, `set_box(~a, ...)`, or as a whole argument to a `Boxof` parameter with the same element refinement"
-               name name name)
-          (walk rest)]
-         [_ (when (pair? (car x)) (walk (car x)))
-            (walk (cdr x))])]))
-  (walk stx))
-
-;; Check one argument that lands in a Boxof parameter position.
-(define (check-box-argument owner callee-name j actual cls add-err! add-obl!)
-  (define name (box-arg-name actual))
-  (define lit (box-arg-literal actual))
-  (define p (and name (hash-ref (current-box-params) name #f)))
-  (define def-entry (and name (hash-ref (current-box-defs) name #f)))
-  (define (reject why)
-    (add-err! (format "call to `~a`, argument ~a" callee-name j)
-              (format "~a, but that position needs ~a; pass `box(<expression>)` directly, forward a `Boxof` parameter declared with the same element refinement, or use a top-level `def name = box(...)` that is only ever used at this refinement"
-                      why (class-desc cls))))
-  (define (check-contents! init what)
-    (match cls
-      [(list 'box #f) (void)]
-      [(list 'box pred)
-       (with-handlers ([unsupported?
-                        (lambda (e)
-                          (add-err! (format "call to `~a`, argument ~a" callee-name j)
-                                    (unsupported-why e)))])
-         (define t (expr->term init (hash)))
-         (define goal (bool-of (parameterize ([current-allow-calls #f])
-                                 (expr->term pred (hash '%v t)))
-                               "a Boxof element refinement"))
-         (add-obl! (obligation owner
-                               (format "call to `~a`, argument ~a (~a)" callee-name j what)
-                               (assemble '() (format "(assert (not ~a))" goal)) (render-claim pred))))]))
-  (cond
-    [p
-     (define actual-cls (param-box-class p))
-     (unless (equal? actual-cls cls)
-       (reject (format "`~a` is ~a" name (class-desc actual-cls))))]
-    [lit (check-contents! lit "box contents")]
-    [def-entry
-     (cond
-       [(equal? (cdr def-entry) cls) (void)]
-       [else
-        (reject (format "the top-level box `~a` is used elsewhere as ~a"
-                        name (class-desc (cdr def-entry))))])]
-    [else
-     (reject (if name
-                 (format "`~a` is neither a `Boxof` parameter of this function nor a top-level `def ~a = box(...)`"
-                         name name)
-                 "the argument is not a `box(...)` expression"))]))
-
 ;; ======================================================================
 ;; Per-function checking
 ;; ======================================================================
-
-;; Does this statement hand a box to a module function, which could
-;; write to it?  (`set_box` itself updates the cache where it is
-;; checked, so it does not need to be caught here.)
-(define (passes-box-to-call? stx box-names)
-  (let loop ([x stx])
-    (cond
-      [(not (pair? x)) #f]
-      [else
-       (match x
-         [(list-rest (? symbol? name) (cons 'parens groups) rest)
-          (or (and (hash-ref (current-sig-table) name #f)
-                   (for/or ([g (in-list groups)])
-                     (match g
-                       [(list 'group (? symbol? v)) (and (memq v box-names) #t)]
-                       [_ #f])))
-              (for/or ([g (in-list groups)]) (loop g))
-              (loop rest))]
-         [_ (or (loop (car x)) (loop (cdr x)))])])))
 
 ;; Statement classification for a multi-statement body.
 ;; A local `def`'s name bound to `t`: a constant equal to it, named
@@ -2782,21 +2597,13 @@
   ;; every parameter the checker models, under its own name.
   (define base-env
     (for/fold ([env (hash)]) ([p (in-list (fn-params f))])
-      (if (param-box-class p) env (hash-set env (param-name p) (param-term p)))))
-  (parameterize ([current-box-params
-                  (for/hash ([p (in-list (fn-params f))]
-                             #:when (param-box-class p))
-                    (values (param-name p) p))]
-                 [current-unbox-cache (make-hash)]
-                 [current-measure-cache (make-hash)]
+      (hash-set env (param-name p) (param-term p))))
+  (parameterize ([current-measure-cache (make-hash)]
                  [current-prefix prefix]
                  [current-extras prefix]
-                 [current-failed-locals failed-locals]
-                 [current-param-env base-env])
-    (define box-names (hash-keys (current-box-params)))
-
+                 [current-failed-locals failed-locals])
     ;; ---- declarations for the parameters the checker models
-    (for ([p (in-list (fn-params f))] #:unless (param-box-class p))
+    (for ([p (in-list (fn-params f))])
       (define t (param-term p))
       (push-prefix! (format "(declare-const ~a ~a)"
                             (param-name p) (or (sort-smt (T-sort t)) "Opaque")))
@@ -2822,8 +2629,7 @@
                                            (unsupported-why e)))])
       (parameterize ([current-allow-calls #f])
         (for ([p (in-list (fn-params f))]
-              #:when (and (not (param-box-class p))
-                          (not (set-member? bad-params (param-name p)))
+              #:when (and (not (set-member? bad-params (param-name p)))
                           (param-refinement p)
                           (not (trivially-true? (param-refinement p)))))
           (match-define (refinement bound pred) (param-refinement p))
@@ -2833,19 +2639,10 @@
                                                        (hash-ref base-env (param-name p))))
                             "a parameter refinement"))))))
 
-    ;; ---- constructor and box usage discipline (total scans)
+    ;; ---- constructor usage (a total scan)
     (check-ctor-escape! (cons 'body (fn-body-groups f))
                         (lambda (fmt . args)
                           (add-err! "constructor use" (apply format fmt args))))
-    (walk-box-tree (cons 'body (fn-body-groups f))
-                   (lambda (n) (hash-ref (current-box-params) n #f))
-                   (lambda (callee-name j actual cls)
-                     (parameterize ([current-extras (box '())])
-                       (check-box-argument (fn-name f) callee-name j actual cls
-                                           add-err! add-obl!)))
-                   (lambda (fmt . args)
-                     (add-err! "`Boxof` use" (apply format fmt args))))
-
     ;; ---- walk the body statement by statement
     (define groups (fn-body-groups f))
     (define stmts (if (null? groups) '() (reverse (cdr (reverse groups)))))
@@ -2861,8 +2658,7 @@
           (define env*
             (cond
               [(eq? kind 'def)
-               (when (or (hash-ref env name #f)
-                         (hash-ref (current-box-params) name #f))
+               (when (hash-ref env name #f)
                  (unsup "local `def ~a` shadows a parameter or an earlier local definition; rename it"
                         name))
                (define t
@@ -2876,7 +2672,7 @@
               ;; names of a larger tuple are unknown values
               [(eq? kind 'defvalues)
                (for ([x (in-list name)])
-                 (when (or (hash-ref env x #f) (hash-ref (current-box-params) x #f))
+                 (when (hash-ref env x #f)
                    (unsup "local `def values(...)` binding `~a` shadows a parameter or an earlier local definition; rename it"
                           x)))
                (define t
@@ -2902,8 +2698,6 @@
               [else
                (statement-assumption! st env)
                env]))
-          (when (passes-box-to-call? st box-names)
-            (hash-clear! (current-unbox-cache)))
           env*)))
 
     ;; ---- obligations from the result expression
@@ -2953,7 +2747,7 @@
          (push-prefix! (format "(assert ~a)" (bool-of (expr->term p-toks env) "`assert`")))))]
     [_ (void)]))
 
-;; Call-site and set_box obligations discovered in one statement.
+;; Call-site obligations discovered in one statement.
 (define (emit-call-obligations! f toks outer-env add-obl! add-err! prefix)
   (define scan-errors (box '()))
   (define calls (parameterize ([current-scan-errors scan-errors]) (find-calls toks outer-env)))
@@ -2984,52 +2778,6 @@
                         #t)])
        (reachability-obligation (fn-name f) callee-name actuals path-conds env))
      => (lambda (o) (when (obligation? o) (add-obl! o)))]
-    [(eq? callee-name 'set_box)
-     (match actuals
-       [(list (list (? symbol? box-name)) value-toks)
-        (define p (hash-ref (current-box-params) box-name #f))
-        (cond
-          [(and (not p) (hash-ref (current-box-defs) box-name #f))
-           => (lambda (entry)
-                (match (cdr entry)
-                  [(list 'box (? list?))
-                   (add-err! (format "`set_box` on `~a`" box-name)
-                             "a top-level box viewed through an element refinement cannot be written inside a function; pass it as a `Boxof` parameter instead")]
-                  [_ (void)]))]
-          [(not p)
-           (add-err! (format "`set_box` on `~a`" box-name)
-                     "the target of `set_box` must be a `Boxof` parameter of this function")]
-          [(and (param-refinement p) (not (trivially-true? (param-refinement p))))
-           (match-define (refinement bound pred) (param-refinement p))
-           (with-handlers ([unsupported?
-                            (lambda (e)
-                              (add-err! (format "`set_box` on `~a`" box-name)
-                                        (unsupported-why e)))])
-             ;; the value's constants stay function-level (the cache
-             ;; below reuses them), but a never-returning call in it
-             ;; excuses only this obligation
-             (define-values (value-t returns)
-               (with-divergence (lambda () (expr->term value-toks env))))
-             ;; the element predicate speaks about the parameters, as at
-             ;; `unbox`, not about whatever a `let` binds at the call
-             (define goal
-               (bool-of (parameterize ([current-allow-calls #f])
-                          (expr->term pred (hash-set (current-param-env) bound value-t)))
-                        "a Boxof element refinement"))
-             (add-obl!
-              (obligation (fn-name f)
-                          (format "set_box on `~a`" box-name)
-                          (assemble (cons returns path-conds) (format "(assert (not ~a))" goal))
-                          (render-claim pred)))
-             ;; After the write this box holds exactly this value, and
-             ;; any OTHER box may be an alias of it, so its cached
-             ;; contents are no longer known.
-             (when (current-unbox-cache)
-               (hash-clear! (current-unbox-cache))
-               (hash-set! (current-unbox-cache) box-name value-t)))]
-          [else (void)])]
-       [_ (add-err! "`set_box`"
-                    "the target of `set_box` must be a `Boxof` parameter named directly")])]
     ;; constructing a datatype value: each refined field is an obligation
     [(hash-ref (current-ctor-table) callee-name #f)
      => (lambda (fields)
@@ -3068,8 +2816,7 @@
           (for ([actual (in-list actuals)]
                 [cp (in-list (fn-params callee))]
                 [j (in-naturals 1)]
-                #:when (and (not (param-box-class cp))
-                            (param-refinement cp)
+                #:when (and (param-refinement cp)
                             (not (trivially-true? (param-refinement cp)))))
             (match-define (refinement bound pred) (param-refinement cp))
             (with-handlers ([unsupported?
@@ -3098,12 +2845,9 @@
 (define (callee-arg-env callee actuals env)
   (for/fold ([e (hash)]) ([a (in-list actuals)] [cp (in-list (fn-params callee))]
                           [j (in-naturals 1)])
-    (cond
-      [(param-box-class cp) e]
-      [else
-       (define t (actual-or-untranslated a j env))
-       (hash-set e (param-name cp)
-                 (if (T? t) (at-declared t (param-base cp) #:in-caller? #t) t))])))
+    (define t (actual-or-untranslated a j env))
+    (hash-set e (param-name cp)
+              (if (T? t) (at-declared t (param-base cp) #:in-caller? #t) t))))
 
 ;; ======================================================================
 ;; DEF obligations
@@ -3114,9 +2858,7 @@
   (define errs '())
   (match-define (rdef name r base rhs-toks) d)
   (define prefix (box '()))
-  (parameterize ([current-box-params (hash)]
-                 [current-unbox-cache (make-hash)]
-                 [current-measure-cache (make-hash)]
+  (parameterize ([current-measure-cache (make-hash)]
                  [current-prefix prefix]
                  [current-extras prefix])
     (define ok?
@@ -3183,51 +2925,8 @@
     [`(group ,(? symbol? head) . ,_) (memq head '(fun import type module measure))]
     [_ #f]))
 
-;; Find `def NAME = box(e)` at the top level.
-(define (collect-box-defs groups)
-  (for/fold ([h (hash)]) ([g0 (in-list groups)])
-    (define g (group-datum g0))
-    (match g
-      [`(group def ,(? symbol? name) (op =) box (parens (group . ,init)))
-       (hash-set h name init)]
-      [`(group def ,(? symbol? name) (op ::) ,_ ... (op =) box (parens (group . ,init)))
-       (hash-set h name init)]
-      [_ h])))
-
-;; Determine the single element class each top-level box is used at.
-;; -> (values name -> (cons init class-or-#f), errors)
-(define (classify-box-defs groups box-defs)
-  (define seen (make-hash))
-  (define errs '())
-  (for ([g0 (in-list groups)] #:unless (skip-group? g0))
-    (define g (group-datum g0))
-    (match g
-      [`(group . ,toks)
-       (walk-box-tree toks
-                      (lambda (n) #f)
-                      (lambda (callee-name j actual cls)
-                        (define n (box-arg-name actual))
-                        (when (and n (hash-ref box-defs n #f))
-                          (define prev (hash-ref seen n 'none))
-                          (cond
-                            [(eq? prev 'none) (hash-set! seen n cls)]
-                            [(not (equal? prev cls))
-                             (set! errs
-                                   (cons (format "box `~a` is passed both to ~a and to ~a; a box may be viewed through only one element refinement"
-                                                 n (class-desc prev) (class-desc cls))
-                                         errs))]
-                            [else (void)])))
-                      (lambda (fmt . as) (void)))]
-      [_ (void)]))
-  (values (for/hash ([(n init) (in-hash box-defs)])
-            (values n (cons init (let ([c (hash-ref seen n 'none)])
-                                   (if (eq? c 'none) #f c)))))
-          (reverse errs)))
-
 ;; Top-level obligations: calls to checked functions from top-level
-;; expression groups (including def right-hand sides), the box
-;; discipline at top level, and the contents check for every
-;; top-level `def name = box(e)` used at a refined box position.
+;; expression groups (including def right-hand sides).
 ;; Top-level `def`s are immutable, so wherever a function's refinement
 ;; or checked body names one, it may assume what the def says: a
 ;; refined def its refinement (proved by def-obligations), a plain one
@@ -3260,8 +2959,6 @@
                          [current-extras lines]
                          [current-allow-calls #f]
                          [current-top-consts table]
-                         [current-box-params (hash)]
-                         [current-unbox-cache (make-hash)]
                          [current-measure-cache (make-hash)])
             (cond
               [(and d (rdef-refinement d) (not (trivially-true? (rdef-refinement d))))
@@ -3279,7 +2976,12 @@
                                      (bool-of (expr->term pred (hash bound t)) "a def refinement")))
                (top-const t (unbox lines))]
               [rhs
-               (define t (expr->term rhs (hash)))
+               (define t
+                 (match rhs
+                   ;; the box itself never changes; nothing is known of
+                   ;; what it holds
+                   [(list 'box (cons 'parens _)) (t-opaque-typed '(Boxof) #f)]
+                   [_ (expr->term rhs (hash))]))
                (cond
                  [(sort-smt (T-sort t))
                   (define const (fresh-name (format "~a_def" name)))
@@ -3305,28 +3007,9 @@
   (define (add-obl0! o) (set! obls (cons o obls)))
   (define add-err! add-err0!)
   (define add-obl! add-obl0!)
-  (parameterize ([current-box-params (hash)]
-                 [current-unbox-cache (make-hash)]
-                 [current-measure-cache (make-hash)]
+  (parameterize ([current-measure-cache (make-hash)]
                  [current-prefix prefix]
                  [current-extras prefix])
-    ;; contents of each classified box def
-    (for ([(name entry) (in-hash (current-box-defs))])
-      (match-define (cons init cls) entry)
-      (match cls
-        [(list 'box (? list? pred))
-         (with-handlers ([unsupported?
-                          (lambda (e)
-                            (add-err! (format "top-level box `~a`" name) (unsupported-why e)))])
-           (parameterize ([current-extras (box '())])
-             (define t (expr->term init (hash)))
-             (define goal (bool-of (parameterize ([current-allow-calls #f])
-                                     (expr->term pred (hash '%v t)))
-                                   "a Boxof element refinement"))
-             (add-obl! (obligation anchor-name
-                                   (format "initial contents of box `~a`" name)
-                                   (assemble '() (format "(assert (not ~a))" goal)) (render-claim pred)))))]
-        [_ (void)]))
     ;; A top-level `def` is in scope for the groups after it: a refined
     ;; one contributes its predicate (already proved by def-obligations),
     ;; a plain one its right-hand side when that translates.  A value
@@ -3398,13 +3081,6 @@
                              (lambda (fmt . args)
                                (add-err! "top-level constructor use"
                                          (apply format fmt args))))
-         (walk-box-tree toks
-                        (lambda (n) #f)
-                        (lambda (callee-name j actual cls)
-                          (parameterize ([current-extras (box '())])
-                            (check-box-argument anchor-name callee-name j actual cls
-                                                add-err! add-obl!)))
-                        (lambda (fmt . as) (void)))
          (for ([c (in-list (find-calls toks env))])
            ;; no prefix at top level, so nothing to hide
            (match-define (list callee-name actuals path-conds call-env _) c)
@@ -3452,8 +3128,7 @@
                (for ([actual (in-list actuals)]
                      [cp (in-list (fn-params callee))]
                      [j (in-naturals 1)]
-                     #:when (and (not (param-box-class cp))
-                                 (param-refinement cp)
+                     #:when (and (param-refinement cp)
                                  (not (trivially-true? (param-refinement cp)))))
                  (match-define (refinement bound pred) (param-refinement cp))
                  (with-handlers ([unsupported?
@@ -3600,7 +3275,6 @@
                        [current-in-measure #t]
                        [current-extras (box '())]
                        [current-prefix (box '())]
-                       [current-unbox-cache (make-hash)]
                        [current-measure-cache (make-hash)])
           (expr->term body-toks env)))
       (unless (equal? (T-sort t) (measure-ret-sort m))
@@ -3644,7 +3318,6 @@
                             [current-in-measure #t]
                             [current-extras (box '())]
                             [current-prefix (box '())]
-                            [current-unbox-cache (make-hash)]
                             [current-measure-cache (make-hash)])
                (bool-of (expr->term pred (hash-set env bound t)) "a datatype field refinement"))))
          (for/list ([f (in-list fields)] [t (in-list terms)]
@@ -3767,10 +3440,7 @@
                                              [_ #f]))]
                               #:when n)
                      n))])
-    (define-values (box-def-table box-def-errs)
-      (classify-box-defs groups (collect-box-defs groups)))
-    (parameterize ([current-box-defs box-def-table]
-                   [current-top-consts (compute-top-consts groups rdefs)])
+    (parameterize ([current-top-consts (compute-top-consts groups rdefs)])
       (define all-obls '())
       ;; Eager declaration check of datatype field predicates: one the
       ;; checker cannot read is reported where it is written, not at the
@@ -3796,16 +3466,13 @@
                                      (parameterize ([current-allow-calls #f]
                                                     [current-extras (box '())]
                                                     [current-prefix (box '())]
-                                                    [current-measure-cache (make-hash)]
-                                                    [current-unbox-cache (make-hash)])
+                                                    [current-measure-cache (make-hash)])
                                        (bool-of (expr->term pred (hash-set env bound (hash-ref env (dfield-name f))))
                                                 "a datatype field refinement"))
                                      #f)))]
                         #:when why)
               (list ctor (format "~a, field `~a`: cannot check: ~a" ctor (dfield-name f) why)))))
-      (define all-errs (append rec-errs rdef-errs field-errs
-                               (for/list ([m (in-list box-def-errs)])
-                                 (list anchor-name m))))
+      (define all-errs (append rec-errs rdef-errs field-errs))
       (for ([f (in-list fns)]
             #:when (or (not interaction?) (memq (fn-name f) pending-fn-names)))
         (define-values (obls errs) (fn-obligations f))

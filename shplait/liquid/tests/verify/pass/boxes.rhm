@@ -1,0 +1,72 @@
+#lang shplait/liquid
+
+// Boxes may be used freely in checked code.  Nothing is known about
+// what one holds, but what is read into a variable does not change.
+
+fun positive({n :: Int | n > 0}) :: {r :: Int | r > 0}:
+  n
+
+fun read_and_test(b :: Boxof(Int)) :: {r :: Int | r >= 0}:
+  def n = unbox(b)
+  set_box(b, 0 - 5)
+  if n > 0
+  | positive(n)
+  | 0
+
+// aliases, local functions, lists, and shadowing are all fine
+fun aliases(b :: Boxof(Int)) :: Boxof(Int):
+  def c = b
+  fun reset(): set_box(c, 0)
+  reset()
+  let b = unbox(first([c])):
+    set_box(c, b + 1)
+  c
+
+read_and_test(box(3))
+unbox(aliases(box(3)))
+
+// In a refinement, `==` on boxes and on values that contain them means
+// the same object, which a write does not change.
+type H
+| hold(b :: Boxof(Int), n :: Int)
+
+fun id(x :: ?a) :: {r :: ?a | r == x}:
+  x
+
+fun keep(h :: H, b :: Boxof(Int)) :: {r :: H | r == h}:
+  set_box(b, 9)
+  id(h)
+
+fun same_after(h :: H, b :: Boxof(Int)) :: {r :: Int | r == 0}:
+  set_box(b, 9)
+  if h == h
+  | 0
+  | 1
+
+// Values without boxes compare as before.
+type C
+| red()
+| blue(n :: Int)
+
+fun compare(x :: C, y :: C) :: {r :: Int | r == 0}:
+  if x == y
+  | block:
+      if y == x | 0 | 1
+  | 0
+
+def bx = box(1)
+def h1 = hold(bx, 1)
+match keep(h1, bx)
+| hold(b, n): unbox(b)
+same_after(h1, bx)
+compare(red(), blue(1))
+
+// a function may use a top-level box
+fun bump(b :: Boxof(Int)) :: {r :: Int | r == 0}:
+  set_box(b, unbox(b) + 1)
+  0
+
+fun use_global() :: {r :: Int | r == 0}:
+  bump(bx) + bump(bx)
+
+use_global()

@@ -6,7 +6,6 @@
 //
 //     fun double({n :: Int | n > 0}) :: {y :: Int | y > 0}: n * 2
 //     def limit :: {k :: Int | k > 0} = 5
-//     fun bump(b :: Boxof({v :: Int | v >= 0})) :: Int: ...
 //
 // Design:
 //
@@ -65,12 +64,11 @@ export:
 meta:
   // One record per `fun`:
   //   [name_stx,
-  //    [[param_id, base_ty_stx, refinement_or_false, kind], ...],
+  //    [[param_id, base_ty_stx, refinement_or_false], ...],
   //    ret_refinement_or_false,
   //    ret_base_ty_stx,
   //    body_stx]
-  // where refinement = [bound_id, base_ty_stx, pred_stx] and kind is
-  // #'plain | #'boxof (Boxof element refinement).  The return base
+  // where refinement = [bound_id, base_ty_stx, pred_stx].  The return base
   // type is stashed separately so the checker knows the SORT of a
   // call's result even when the return type carries no refinement.
   def mutable fun_stash :: List = []
@@ -132,7 +130,6 @@ meta:
         ~catch _: [b]
     Syntax.make_group([Syntax.make([#'block] ++ gs)])
   fun enc_bool(b) :: Syntax: Syntax.make_group([b])
-  fun enc_sym(sym) :: Syntax: Syntax.make_group([to_string(sym)])
   fun enc_list(l :: List) :: Syntax: Syntax.make_group([Syntax.make([#'parens] ++ l)])
   fun enc_ref(r):
     if r == #false
@@ -142,7 +139,7 @@ meta:
       let rl :~ List = r
       enc_list([enc_id(rl[0])] ++ rl.rest.map(enc_group))
   fun enc_param(p :~ List):
-    enc_list([enc_id(p[0]), enc_group(p[1]), enc_ref(p[2]), enc_sym(p[3])])
+    enc_list([enc_id(p[0]), enc_group(p[1]), enc_ref(p[2])])
   fun enc_fun(rec :~ List):
     let params = enc_list((rec[1] :~ List).map(enc_param))
     enc_list([enc_id(rec[0]), params, enc_ref(rec[2]), enc_group(rec[3]), enc_body(rec[4])])
@@ -176,9 +173,6 @@ meta:
     match g
     | '#false': #false
     | '#true': #true
-  fun dec_sym(g :~ Syntax) :: Symbol:
-    match g
-    | '$(str :: String)': Symbol.from_string(str.unwrap())
   fun dec_ref(g :~ Syntax):
     match g
     | '#false': #false
@@ -186,8 +180,8 @@ meta:
         let [b, & rest] = dec_list(g)
         [dec_id(b)] ++ rest.map(dec_group)
   fun dec_param(p :~ Syntax) :: List:
-    let [pid, base, r, kind] = dec_list(p)
-    [dec_id(pid), dec_group(base), dec_ref(r), dec_sym(kind)]
+    let [pid, base, r] = dec_list(p)
+    [dec_id(pid), dec_group(base), dec_ref(r)]
   fun dec_fun(g :~ Syntax) :: List:
     let [id, params, ret, ret_base, body] = dec_list(g)
     [dec_id(id), dec_list(params).map(dec_param), dec_ref(ret), dec_group(ret_base), dec_body(body)]
@@ -224,35 +218,24 @@ meta:
       base
       bound     // predicate's bound identifier ('' when unrefined)
       pred      // '' when unrefined
-      kind
   | '{$(id :: Identifier) :: $t ... | $g; ...}':
       field cleaned = '$id :: $t ...'
       field binder = id
       field base = '$t ...'
       field bound = id
       field pred = join_groups([g, ...])
-      field kind = #'plain
-  | '$(id :: Identifier) $(_ && '::') $(bx && 'Boxof')({$(el :: Identifier) :: $t ... | $g; ...})':
-      field cleaned = '$id :: $bx($t ...)'
-      field binder = id
-      field base = '$t ...'
-      field bound = el
-      field pred = join_groups([g, ...])
-      field kind = #'boxof
   | '$(id :: Identifier) $(_ && '::') $t ...':
       field cleaned = '$id :: $t ...'
       field binder = id
       field base = '$t ...'
       field bound = ''
       field pred = ''
-      field kind = #'plain
   | '$(id :: Identifier)':
       field cleaned = '$id'
       field binder = id
       field base = ''
       field bound = ''
       field pred = ''
-      field kind = #'plain
 
   // Datatype field: `name :: T` or `name :: {v :: T | P}`.  The brace
   // is an ANNOTATION here (as on `def` and return types), naming the
@@ -423,7 +406,7 @@ decl.macro 'liquid_module_end()':
 type_expr.just_macro '#%braces $g ...':
   ~op_stx self
   syntax_meta.error("refinements are allowed only on `fun` parameters and results, "
-                      +& "`Boxof` elements, `def`s, and datatype fields",
+                      +& "`def`s, and datatype fields, and not on what a box, a list, or an array holds",
                     self)
 
 // ------------------------------------------------------------------
@@ -519,7 +502,7 @@ defn.macro
     when internal_definition()
     | refinement_only_at_top_level("function `" +& Syntax.unwrap(id) +& "`", id)
     stash_fun([id,
-               [[a.binder, a.base, refinement_of(a.bound, a.pred), a.kind], ...],
+               [[a.binder, a.base, refinement_of(a.bound, a.pred)], ...],
                [r, '$rt ...', join_groups([rg, ...])],
                '$rt ...',
                body])
@@ -530,7 +513,7 @@ defn.macro
     cond
     | !internal_definition():
         stash_fun([id,
-                   [[a.binder, a.base, refinement_of(a.bound, a.pred), a.kind], ...],
+                   [[a.binder, a.base, refinement_of(a.bound, a.pred)], ...],
                    #false,
                    '$ret ...',
                    body])
@@ -544,7 +527,7 @@ defn.macro
     cond
     | !internal_definition():
         stash_fun([id,
-                   [[a.binder, a.base, refinement_of(a.bound, a.pred), a.kind], ...],
+                   [[a.binder, a.base, refinement_of(a.bound, a.pred)], ...],
                    #false,
                    '',
                    body])
