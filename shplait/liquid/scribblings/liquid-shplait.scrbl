@@ -125,7 +125,6 @@ following positions:
   @item{a @rhombus(fun) parameter: @rhombus(fun f({n :: Int | n > 0}) :: Int: n);}
   @item{a @rhombus(fun) result: @rhombus(fun f(n :: Int) :: {y :: Int | y >= 0}: n * n);}
   @item{a @rhombus(def): @rhombus(def limit :: {k :: Int | k > 0} = 5);}
-  @item{a @rhombus(Boxof) element: @rhombus(b :: Boxof({v :: Int | v >= 0}));}
   @item{a datatype field: @rhombus(circle(radius :: {r :: Int | r > 0})).}
 )
 
@@ -290,10 +289,10 @@ check at direct constructors. In the example above, a call like
 @rhombus(map(circle, xs)) would result in an error.
 
 @// ------------------------------------------------------------
-@section(~tag: "options"){Options, Pairs, and Characters}
+@section(~tag: "options"){Options, Pairs, Characters, and Strings}
 
 Liquid Shplait supports
-options, pairs, and characters. A predicate can test an
+options, pairs, characters, and strings. A predicate can test an
 option with @rhombus(is_none) and @rhombus(is_some), which Liquid
 Shplait adds to Shplait's built-in functions, and can take a pair apart
 with @rhombus(fst) and @rhombus(snd):
@@ -330,9 +329,9 @@ A predicate has no way to name the value inside a @rhombus(some) by
 itself (because @rhombus(none()) has no such value); it can compare the
 whole option instead, as in @rhombus(o == some(n)).
 
-What the checker knows about a string or a list is its length, and
-that is lost when the string or list is put in an option or a pair:
-in @rhombus(match some(s) | some(t): ...), the length of @rhombus(t)
+What the checker knows about a list is its length, and
+that is lost when the list is put in an option or a pair:
+in @rhombus(match some(l) | some(t): ...), the length of @rhombus(t)
 is unknown.
 
 A pair's
@@ -341,6 +340,21 @@ A predicate cannot refer to the components of a tuple of another size.
 
 A character literal is written @rhombus(Char"a"); characters may be
 compared with @rhombus(==) and @rhombus(!=).
+
+Strings may be compared with @rhombus(==) and @rhombus(!=), and a
+predicate may use string literals, @rhombus(string_length), and
+@rhombus(string_append). In a body, the checker knows the results of
+@rhombus(substring) and @rhombus(string_get) too:
+
+@rhombusblock(
+  fun tag({s :: String | s == "a" || s == "b"}) :: {t :: String | t == "a"}:
+    if s == "b"
+    | "a"
+    | s
+
+  fun greet(name :: String) :: {g :: String | g == string_append("hello, ", name)}:
+    string_append("hello, ", name)
+)
 
 @// ------------------------------------------------------------
 @section(~tag: "measures"){Measure Functions}
@@ -402,9 +416,9 @@ means they must provide a value even when no meaningful one exists: e.g., the
 either make this value meaningless, or guard against it ever being used (e.g.,
 only caring about the value of @rhombus(ohd) in the @rhombus(ocons) case).
 
-A predicate cannot refer to the elements of a list, string, or array, only
+A predicate cannot refer to the elements of a list or an array, only
 to their lengths, through the measures @rhombus(length),
-@rhombus(string_length), @rhombus(array_length), @rhombus(is_empty), and
+@rhombus(array_length), @rhombus(is_empty), and
 @rhombus(is_cons).
 
 @// ------------------------------------------------------------
@@ -428,9 +442,8 @@ result expression, and it may contain:
     @rhombus(sub1), @rhombus(is_even), @rhombus(is_odd), the list,
     string, and array measures, and @rhombus(cons), which the checker
     models exactly;}
-  @item{options, pairs, and characters (@secref("options"));}
-  @item{@rhombus(make_array), @rhombus(Array), @rhombus(string_append),
-    @rhombus(substring), @rhombus(append), @rhombus(reverse),
+  @item{options, pairs, characters, and strings (@secref("options"));}
+  @item{@rhombus(make_array), @rhombus(Array), @rhombus(append), @rhombus(reverse),
     @rhombus(map), @rhombus(filter), and @rhombus(rest), whose results'
     lengths the checker knows (for @rhombus(filter), only that the
     length is at most the input's);}
@@ -548,30 +561,34 @@ it is definitely equal to another.
 @// ------------------------------------------------------------
 @section(~tag: "boxes"){Mutable State}
 
-Liquid Shplait allows a small amount of mutable state to be combined with
-refinements. It permits writing a refinement on a @rhombus(Boxof) element.
-Every write must re-establish it, so every read may assume it:
+Liquid Shplait does not mix mutable state with refinements. A refinement
+is a lasting fact, but the contents of a box can change. Therefore, a
+refinement cannot describe what a @rhombus(Boxof) holds, and a predicate
+cannot use @rhombus(unbox).
+
+Programs may still use boxes. The checker knows nothing about the result of
+an @rhombus(unbox), not even that two in a row are equal. To use the contents
+where a refinement must hold, read them into a variable, which cannot
+change, and test it:
 
 @rhombusblock(
-  fun bump(b :: Boxof({v :: Int | v >= 0})) :: Void:
-    set_box(b, unbox(b) + 1)
+  fun half({n :: Int | n > 0}) :: Int:
+    n / 2
 
-  def counter = box(0)
-
-  bump(counter)
+  fun halve(b :: Boxof(Int)) :: Void:
+    def n = unbox(b)
+    if n > 0
+    | set_box(b, half(n))
+    | error(#'halve, "not positive")
 )
+
+Shplait's @rhombus(==) compares the contents of boxes and arrays, so two values
+that contain them may be equal at one moment and not at another. The checker
+therefore learns nothing lasting when such a test succeeds. In a predicate,
+@rhombus(==) on such values means that they are the same object.
 
 Liquid Shplait has not been proven sound, and state interacts with the other
 features of the language in odd ways. Therefore, use it with caution.
-Nevertheless, to try to ensure soundness, there are various restrictions on
-boxes. A @rhombus(Boxof) parameter
-may appear only in @rhombus(unbox(b)) and @rhombus(set_box(b, e)), or
-as a whole argument to another @rhombus(Boxof) parameter with the same
-element refinement. The argument for a @rhombus(Boxof) parameter must
-be a literal @rhombus(box(e)), such a parameter, or a top-level
-@rhombus(def) of a @rhombus(box(e)) used at only one refinement.
-Without these rules, a box could be written through one view and read
-through a stronger one.
 
 @// ------------------------------------------------------------
 @section(~tag: "boundary"){Checks at the Boundary}
@@ -629,15 +646,16 @@ predicate ::= integer | #true | #false | true | false
             | ( predicate )
             | if predicate | predicate | predicate
             | builtin(predicate, ...)       max min add1 sub1 is_even is_odd
+                                            string_append
             | measure(identifier)           length string_length array_length
                                             is_empty is_cons
             | is_none(predicate) | is_some(predicate)
             | fst(predicate) | snd(predicate)
             | none() | some(predicate) | values(predicate, predicate)
             | Char"c"                       a character, with == and != only
+            | "string"                      a string
             | name(predicate, ...)          a measure fun of this module
             | ctor(predicate, ...)          a constructor of this module
-            | unbox(identifier)             a Boxof parameter
             | #'identifier                  a symbol, with == and != only
 }
 

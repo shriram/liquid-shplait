@@ -106,19 +106,6 @@ check_rejects:
     add
   ~throws "function `add` is not one"
 
-// internal_fun_uses_box
-//
-// A function defined inside another may not use the enclosing
-// function's box: it may run after the box has changed, and the
-// checker tracks a box only in the function that receives it.
-check_rejects:
-  fun f(b :: Boxof({v :: Int | v >= 0})) :: Int:
-    fun reset() :: Void:
-      set_box(b, 0)
-    reset()
-    unbox(b)
-  ~throws "may not use the enclosing function's `Boxof` parameter `b`"
-
 // internal_measure
 //
 // A measure defined inside a function (it was silently accepted).
@@ -150,16 +137,6 @@ check_rejects:
     let {m :: Int | m > 0} = n * n + 1:
       m
   ~throws "a `let` binding cannot have a refinement"
-
-// let_shadows
-//
-// A `let` may shadow any other binding (see verify/pass/let_refinement.rhm),
-// but not a `Boxof` parameter, whose uses the checker polices by name.
-check_rejects:
-  fun f(b :: Boxof({v :: Int | v >= 0})) :: {r :: Int | r > 0}:
-    let b = 5:
-      b
-  ~throws "`let b` shadows a `Boxof` parameter; rename it"
 
 // let_unmodeled_used
 //
@@ -404,3 +381,66 @@ check_rejects:
       safe_div(10, n)
     | 0
   ~throws "local `def n` shadows a parameter or an earlier local definition; rename it"
+
+// box_contents_refined
+//
+// A refinement may not describe what a box holds, which can change.
+// This is from Yigit Efe Enhos: the two refinements have the same text
+// but different `n`s, so it verified and returned 9.
+check_rejects:
+  fun lower(n :: Int, b :: Boxof({v :: Int | v >= n})) :: Void:
+    set_box(b, n)
+
+  fun f(n :: Int, b :: Boxof({v :: Int | v >= n})) :: {r :: Int | r >= n}:
+    lower(n - 1, b)
+    unbox(b)
+
+  f(10, box(10))
+  ~throws "refinements are allowed only on `fun` parameters and results"
+
+// box_contents_refined_trivially
+//
+// Not even with nothing to say.
+check_rejects:
+  fun f(b :: Boxof({v :: Int | #true})) :: Int:
+    unbox(b)
+  ~throws "refinements are allowed only on `fun` parameters and results"
+
+// unbox_in_result
+//
+// Nor may a refinement read a box.
+check_rejects:
+  fun f(b :: Boxof(Int)) :: {r :: Int | r == unbox(b)}:
+    unbox(b)
+  ~throws "a predicate may not call `unbox`: the contents of a box can change"
+
+// unbox_in_parameter
+//
+// The same, on a parameter.
+check_rejects:
+  fun f(b :: Boxof(Int), {n :: Int | n < unbox(b)}) :: Int:
+    n
+  ~throws "a predicate may not call `unbox`: the contents of a box can change"
+
+// unbox_in_box_refinement
+//
+// The same, on the box itself.
+check_rejects:
+  fun f({b :: Boxof(Int) | unbox(b) > 0}) :: Int:
+    unbox(b)
+  ~throws "a predicate may not call `unbox`: the contents of a box can change"
+
+// measure_compares_boxes
+//
+// A measure is read as a lasting fact but computed with `==`.
+check_rejects:
+  type H
+  | hold(b :: Boxof(Int), other :: Int)
+
+  type P
+  | p(x :: H, y :: H)
+
+  measure fun same(v :: P) :: Boolean:
+    match v
+    | p(x, y): x == y
+  ~throws "a measure may not use `==`"
